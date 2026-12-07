@@ -37,18 +37,36 @@ const refused = (stderr: string, exitCode = EXIT_RETYPE): VerbOutput => ({
 });
 
 const CLIENTS_PATH = "/clients/";
+const DYNAMIC_CLIENTS_PATH = "/clients/dynamic/";
+const DYNAMIC_ID_PATTERN = /^[0-9a-f]{32}$/;
 
 export function hostedClientId(publicUrl: string, name: string): string {
   return `${publicUrl}${CLIENTS_PATH}${name}`;
 }
 
+export function dynamicClientId(publicUrl: string, id: string): string {
+  return `${publicUrl}${DYNAMIC_CLIENTS_PATH}${id}`;
+}
+
 /**
- * null when `clientId` is not under this duoduo's `/clients/`: an external
- * document. Otherwise the name it names, or "" for any other spelling
- * under the prefix (a case variant, a further segment, a query): an unknown
- * hosted document, never fetched.
+ * The registration id when `clientId` names a dynamic client of this duoduo
+ * (`<publicUrl>/clients/dynamic/<32 hex>`), or null otherwise.
+ */
+export function dynamicIdOf(clientId: string, publicUrl: string): string | null {
+  const prefix = `${publicUrl}${DYNAMIC_CLIENTS_PATH}`;
+  if (!clientId.startsWith(prefix)) return null;
+  const id = clientId.slice(prefix.length);
+  return DYNAMIC_ID_PATTERN.test(id) ? id : null;
+}
+
+/**
+ * null when `clientId` is not under this duoduo's `/clients/`, or names a
+ * dynamic client registration (`dynamicIdOf`). Otherwise the name it names, or
+ * "" for any other spelling under the prefix (a case variant, a further
+ * segment, a query): an unknown hosted document, never fetched.
  */
 export function hostedNameOf(clientId: string, publicUrl: string): string | null {
+  if (dynamicIdOf(clientId, publicUrl) !== null) return null;
   let parsed: URL;
   try {
     parsed = new URL(clientId);

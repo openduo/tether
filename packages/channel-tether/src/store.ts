@@ -122,6 +122,18 @@ export function missingScopes(auth: Authenticated, scopes: readonly string[]): s
 export type HostedClient = { name: string; redirect_uris: string[]; created_at: string };
 export type HostedClients = Record<string, HostedClient>;
 
+/**
+ * A loopback-only client registered at POST /register. Held in memory only,
+ * with the same lifetime and cap as authorize challenges, so unauthenticated
+ * callers cannot grow state/ on disk.
+ */
+export type DynamicClient = {
+  id: string;
+  clientName: string | null;
+  redirectUris: string[];
+  expiresAt: number;
+};
+
 /** 32 random bytes: tokens, codes, challenges and enrollment secrets. */
 const SECRET_BYTES = 32;
 /** grant_id: 128 random bits, so two grants never share an id or a mailbox URI. */
@@ -173,6 +185,8 @@ export class Store {
   private chain: Promise<unknown> = Promise.resolve();
   private readonly challenges = new Map<string, Challenge>();
   private readonly codes = new Map<string, AuthorizationCode>();
+  /** Ephemeral loopback-only dynamic registrations (POST /register), keyed by id. */
+  private readonly dynamicClients = new Map<string, DynamicClient>();
   /** Client-assertion ids seen, keyed by client and jti, until their exp (ms). */
   private readonly assertionIds = new Map<string, number>();
   private readonly lastUsed = new Map<string, Date>();
@@ -369,7 +383,10 @@ export class Store {
    * continues. The caller has refused a name held by another client. Call
    * inside `serialize`.
    */
-  async commitGrant(bound: AuthorizationCode): Promise<{ token: string; grant: Grant }> {
+  async commitGrant(
+    bound: AuthorizationCode,
+    resource: string = bound.resource
+  ): Promise<{ token: string; grant: Grant }> {
     const token = randomSecret();
     const grant: Grant = {
       grant_id: crypto.randomBytes(GRANT_ID_BYTES).toString("hex"),
@@ -377,7 +394,7 @@ export class Store {
       name: bound.name,
       token_digest: sha256Hex(token),
       scopes: [...bound.scopes],
-      resource: bound.resource,
+      resource,
       client_name: bound.clientName,
       approved_at: this.now().toISOString()
     };
@@ -403,6 +420,51 @@ export class Store {
   /** Call inside `serialize`. */
   async writePasskeys(passkeys: Passkey[]): Promise<void> {
     await writeJsonAtomic(this.passkeysFile, passkeys);
+  }
+
+  // --- dynamic clients (RFC 7591, loopback-only, in-memory) ----------------------
+
+  private pruneDynamicClients(): void {
+    const now = this.now().getTime();
+    for (const [id, client] of this.dynamicClients) {
+      if (client.expiresAt <= now) this.dynamicClients.delete(id);
+    }
+  }
+
+  /**
+   * Store a loopback-only dynamic registration in memory. Bounded by the
+   * challenge cap (evicting the oldest at cap) and expiring with the challenge
+   * lifetime, so spam cannot fill memory or lock out the owner.
+   */
+  registerDynamicClient(
+    input: { clientName: string | null; redirectUris: string[] },
+    lifetimeMs: number,
+    cap: number
+  ): DynamicClient {
+    this.pruneDynamicClients();
+    for (const oldest of this.dynamicClients.keys()) {
+      if (this.dynamicClients.size < cap) break;
+      this.dynamicClients.delete(oldest);
+    }
+    const id = crypto.randomBytes(GRANT_ID_BYTES).toString("hex");
+    const client: DynamicClient = {
+      id,
+      clientName: input.clientName,
+      redirectUris: [...input.redirectUris],
+      expiresAt: this.now().getTime() + lifetimeMs
+    };
+    this.dynamicClients.set(id, client);
+    return client;
+  }
+
+  getDynamicClient(id: string): DynamicClient | null {
+    const found = this.dynamicClients.get(id);
+    if (found === undefined) return null;
+    if (found.expiresAt <= this.now().getTime()) {
+      this.dynamicClients.delete(id);
+      return null;
+    }
+    return found;
   }
 
   // --- hosted client documents ---------------------------------------------------

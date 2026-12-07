@@ -38,7 +38,7 @@ const COMMANDS: Record<string, Spec> = {
   record: {
     positionals: [],
     options: ["conversation", "board-rev", "said", "did", "outcome", "from", "artifact", "model"],
-    flags: []
+    flags: ["stdin"]
   },
   listen: { positionals: [], options: [], flags: ["follow"] }
 };
@@ -62,6 +62,7 @@ export const USAGE = `duoduo-tether: connect an agent to a duoduo host as a conn
   duoduo-tether send [--to <address>] [--in-reply-to <id>] [--idempotency-key <key>] [<message>]
   duoduo-tether record --conversation <id> --board-rev <rev> --said <text> --did <text>
                        --outcome <text> [--from <who>] [--artifact <where>] [--model <id>]
+                       [--stdin]
   duoduo-tether listen [--follow]
 
 Every command but login takes --host <host> (needed when logged in to several hosts) and
@@ -133,7 +134,7 @@ function toolArgs(parsed: Parsed): Json {
     args[TOOL_OPTIONS[key] ?? key] = key === "types" ? value.split(",") : value;
   }
   for (const flag of parsed.flags) {
-    if (flag === "json" || flag === "follow") continue;
+    if (flag === "json" || flag === "follow" || flag === "stdin") continue;
     args[TOOL_OPTIONS[flag] ?? flag] = true;
   }
   return args;
@@ -164,7 +165,21 @@ const TOOLS: Record<string, string> = {
 
 async function runTool(io: CliIo, parsed: Parsed): Promise<number> {
   const { connection } = await loadConnection(io.env, parsed.options.host);
-  const args = toolArgs(parsed);
+  const cliArgs = toolArgs(parsed);
+  let args: Json = cliArgs;
+  if (parsed.command === "record" && parsed.flags.has("stdin")) {
+    const raw = await io.readStdin();
+    let fromStdin: unknown;
+    try {
+      fromStdin = JSON.parse(raw);
+    } catch {
+      throw usage("record --stdin expects one JSON object on standard input.");
+    }
+    if (!isRecord(fromStdin)) {
+      throw usage("record --stdin expects one JSON object on standard input.");
+    }
+    args = { ...fromStdin, ...cliArgs };
+  }
   if (parsed.command === "memory") args.path = parsed.positionals[0];
   if (parsed.command === "mail" && parsed.positionals[0] !== undefined) {
     args.id = parsed.positionals[0];

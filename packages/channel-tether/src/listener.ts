@@ -31,6 +31,7 @@ import {
   enrollOptions,
   exchangeToken,
   protectedResourceMetadata,
+  registerClient,
   revokeToken,
   type OAuthDeps,
   type Reply
@@ -112,9 +113,13 @@ export function createTetherApp(deps: TetherAppDeps): FastifyInstance {
   app.get("/.well-known/oauth-protected-resource", async (_request, reply) =>
     send(reply, protectedResourceMetadata(publicUrl))
   );
+  app.get("/.well-known/oauth-protected-resource/mcp", async (_request, reply) =>
+    send(reply, protectedResourceMetadata(publicUrl, `${publicUrl}/mcp`))
+  );
   app.get("/.well-known/oauth-authorization-server", async (_request, reply) =>
     send(reply, authorizationServerMetadata(publicUrl))
   );
+  app.post("/register", async (request, reply) => send(reply, registerClient(oauth, request.body)));
   app.get("/authorize", async (request, reply) =>
     send(reply, await authorizeGet(oauth, record(request.query)))
   );

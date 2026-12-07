@@ -6,15 +6,17 @@ its local unix socket; the daemon does not know tether exists.
 
 ## Routes
 
-| Path                                           | Methods   | Purpose                                                            |
-| ---------------------------------------------- | --------- | ------------------------------------------------------------------ |
-| `/mcp`                                         | POST      | The MCP endpoint (Streamable HTTP); GET answers 405, no SSE stream |
-| `/.well-known/oauth-protected-resource`        | GET       | Protected resource metadata (RFC 9728)                             |
-| `/.well-known/oauth-authorization-server`      | GET       | Authorization server metadata (RFC 8414)                           |
-| `/authorize`                                   | GET, POST | The authorize page; the owner approves with a passkey              |
-| `/token`                                       | POST      | Authorization code exchange                                        |
-| `/revoke`                                      | POST      | Token revocation (RFC 7009)                                        |
-| `/enroll`, `/enroll/options`, `/enroll/finish` | GET, POST | One-time passkey enrollment for the owner                          |
+| Path                                           | Methods   | Purpose                                                              |
+| ---------------------------------------------- | --------- | -------------------------------------------------------------------- |
+| `/mcp`                                         | POST      | The MCP endpoint (Streamable HTTP); GET answers 405, no SSE stream   |
+| `/.well-known/oauth-protected-resource`        | GET       | Protected resource metadata (RFC 9728, origin resource)              |
+| `/.well-known/oauth-protected-resource/mcp`    | GET       | Protected resource metadata (RFC 9728 §3.1, `/mcp` resource)         |
+| `/.well-known/oauth-authorization-server`      | GET       | Authorization server metadata (RFC 8414)                             |
+| `/register`                                    | POST      | Loopback-only dynamic client registration (RFC 7591, public clients) |
+| `/authorize`                                   | GET, POST | The authorize page; the owner approves with a passkey                |
+| `/token`                                       | POST      | Authorization code exchange                                          |
+| `/revoke`                                      | POST      | Token revocation (RFC 7009)                                          |
+| `/enroll`, `/enroll/options`, `/enroll/finish` | GET, POST | One-time passkey enrollment for the owner                            |
 
 `/mcp` answers 401 to a token it does not find (missing, revoked, replaced, or issued under another
 public URL), and 503 when it cannot read its grants: then the token was not checked, and the client
@@ -26,8 +28,17 @@ there are no cookies, and no route reads one.
 ## OAuth
 
 - Clients identify with a Client ID Metadata Document: the `client_id` is an `https` URL whose JSON
-  document names the client and its return addresses. There is no dynamic registration.
-- Grant type `authorization_code` only, with PKCE `S256`.
+  document names the client and its return addresses.
+- Public native clients without a Client ID Metadata Document (such as Gemini CLI) can also register
+  ephemerally at `POST /register` (RFC 7591). Dynamic registration accepts only
+  `token_endpoint_auth_method: "none"`, `authorization_code` with `code`, and loopback `http` return
+  addresses (`127.0.0.1`, `localhost` or `[::1]`). Registrations live in memory only with the
+  challenge lifetime and cap (`ALADUO_TETHER_CHALLENGE_LIFETIME_MS`, `ALADUO_TETHER_CHALLENGE_CAP`),
+  write nothing to disk before approval, and still require the owner's passkey.
+- Grant type `authorization_code` only, with PKCE `S256`. The RFC 8707 `resource` parameter may be
+  either `<public URL>` (with or without trailing `/`) or `<public URL>/mcp` (with or without
+  trailing `/`); the token exchange must send the same resource as the authorization request, and
+  the resulting grant is bound to `<public URL>`.
 - Token endpoint authentication is `none` or `private_key_jwt` (RS256, keys from the document's
   `jwks_uri`), as the client's document declares. A client bound to `private_key_jwt` never gets a
   token on PKCE alone.

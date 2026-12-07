@@ -88,12 +88,13 @@ describe("an assistant over MCP, end to end", () => {
     });
     expect(unauthorized.status).toBe(401);
     expect(unauthorized.headers["www-authenticate"]).toContain(
-      `resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource"`
+      `resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource/mcp"`
     );
     const resourceMeta = await request({
       method: "GET",
-      path: "/.well-known/oauth-protected-resource"
+      path: "/.well-known/oauth-protected-resource/mcp"
     });
+    expect(JSON.parse(resourceMeta.body).resource).toBe(`${PUBLIC}/mcp`);
     expect(JSON.parse(resourceMeta.body).authorization_servers).toEqual([PUBLIC]);
     const serverMeta = await request({
       method: "GET",
@@ -365,11 +366,12 @@ describe("an assistant over MCP, end to end", () => {
     });
     expect(unauthorized.status).toBe(401);
     expect(unauthorized.headers.get("www-authenticate")).toContain(
-      `resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource"`
+      `resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource/mcp"`
     );
     const resourceMeta = (await (
-      await fetch(`${base}/.well-known/oauth-protected-resource`)
+      await fetch(`${base}/.well-known/oauth-protected-resource/mcp`)
     ).json()) as { resource: string; authorization_servers: string[] };
+    expect(resourceMeta.resource).toBe(`${PUBLIC}/mcp`);
     expect(resourceMeta.authorization_servers).toEqual([PUBLIC]);
     const serverMeta = (await (
       await fetch(`${base}/.well-known/oauth-authorization-server`)

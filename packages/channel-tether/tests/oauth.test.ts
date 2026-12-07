@@ -82,6 +82,16 @@ describe("discovery", () => {
       scopes_supported: [...SCOPES],
       bearer_methods_supported: ["header"]
     });
+    const mcpResource = JSON.parse(
+      (await h.app.inject({ method: "GET", url: "/.well-known/oauth-protected-resource/mcp" }))
+        .payload
+    );
+    expect(mcpResource).toEqual({
+      resource: `${PUBLIC}/mcp`,
+      authorization_servers: [PUBLIC],
+      scopes_supported: [...SCOPES],
+      bearer_methods_supported: ["header"]
+    });
     const server = JSON.parse(
       (await h.app.inject({ method: "GET", url: "/.well-known/oauth-authorization-server" }))
         .payload
@@ -91,6 +101,7 @@ describe("discovery", () => {
       authorization_endpoint: `${PUBLIC}/authorize`,
       token_endpoint: `${PUBLIC}/token`,
       revocation_endpoint: `${PUBLIC}/revoke`,
+      registration_endpoint: `${PUBLIC}/register`,
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code"],
       code_challenge_methods_supported: ["S256"],
@@ -106,6 +117,8 @@ describe("discovery", () => {
     const h = await pluginHarness({ config: { publicUrl: null } });
     for (const [method, url] of [
       ["GET", "/.well-known/oauth-protected-resource"],
+      ["GET", "/.well-known/oauth-protected-resource/mcp"],
+      ["POST", "/register"],
       ["GET", "/authorize"],
       ["POST", "/token"],
       ["POST", "/mcp"],
@@ -148,7 +161,7 @@ describe("GET /authorize", () => {
     ["response_type", { response_type: "token" }],
     ["code_challenge_method", { code_challenge_method: "plain" }],
     ["code_challenge", { code_challenge: "short" }],
-    ["resource", { resource: `${PUBLIC}/mcp` }],
+    ["resource", { resource: `${PUBLIC}/other` }],
     ["scope", { scope: "context:read admin" }]
   ])("a bad %s is a page, never a redirect to the unverified address", async (_label, params) => {
     const h = await pluginHarness();
@@ -1381,4 +1394,237 @@ describe("private_key_jwt clients", () => {
       expect(refused.payload).toContain('class="reason"');
     }
   );
+});
+
+describe("dynamic client registration (POST /register) and /mcp resource", () => {
+  const GEMINI_REDIRECT = "http://localhost:54321/oauth/callback";
+  const JSON_HEADERS = { "content-type": "application/json" };
+
+  it("Gemini CLI connects end to end via /register, resource=/mcp, passkey and /token with no network fetch", async () => {
+    const h = await pluginHarness();
+    // 1. Dynamic client registration with Gemini CLI's exact payload shape.
+    const registered = await h.app.inject({
+      method: "POST",
+      url: "/register",
+      headers: JSON_HEADERS,
+      payload: JSON.stringify({
+        client_name: "Gemini CLI MCP Client",
+        redirect_uris: [GEMINI_REDIRECT],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        scope: SCOPES.join(" ")
+      })
+    });
+    expect(registered.statusCode).toBe(201);
+    expect(registered.headers["cache-control"]).toBe("no-store");
+    const regBody = JSON.parse(registered.payload) as {
+      client_id: string;
+      client_name: string;
+      redirect_uris: string[];
+      grant_types: string[];
+      response_types: string[];
+      token_endpoint_auth_method: string;
+    };
+    expect(regBody.client_id).toMatch(new RegExp(`^${PUBLIC}/clients/dynamic/[0-9a-f]{32}$`));
+    expect(regBody.client_name).toBe("Gemini CLI MCP Client");
+    expect(regBody.redirect_uris).toEqual([GEMINI_REDIRECT]);
+    expect(regBody.grant_types).toEqual(["authorization_code"]);
+    expect(regBody.response_types).toEqual(["code"]);
+    expect(regBody.token_endpoint_auth_method).toBe("none");
+    // Unauthenticated registration writes nothing to state/ on disk.
+    expect(await readJsonFile(path.join(h.stateDir, "clients.json"))).toBeNull();
+
+    // 2. Authorize with resource=<publicUrl>/mcp.
+    const { verifier, challenge: codeChallenge } = pkce();
+    const page = await h.app.inject({
+      method: "GET",
+      url: authorizeUrl({
+        clientId: regBody.client_id,
+        redirectUri: GEMINI_REDIRECT,
+        challenge: codeChallenge,
+        resource: `${PUBLIC}/mcp`
+      })
+    });
+    expect(page.statusCode).toBe(200);
+    expect(page.payload).toContain("Gemini CLI MCP Client");
+    expect(page.payload.match(/<span class="verified">/g)).toHaveLength(2);
+    expect(/id="name" name="name" value="([^"]*)"/.exec(page.payload)?.[1]).toBe(
+      "gemini-cli-mcp-client"
+    );
+
+    // 3. Approve with passkey and owner-chosen name.
+    const challenge = challengeOf(page.payload);
+    const approved = await submit(h, challenge, {
+      name: "gemini",
+      assertion: assertionFor(h, challenge)
+    });
+    const location = approvalLocation(approved);
+    expect(location).not.toBeNull();
+    expect(location!.origin + location!.pathname).toBe(GEMINI_REDIRECT);
+    expect(location!.searchParams.get("iss")).toBe(PUBLIC);
+
+    // 4. Exchange code with matching resource=<publicUrl>/mcp.
+    const token = await h.app.inject({
+      method: "POST",
+      url: "/token",
+      headers: FORM,
+      payload: form({
+        grant_type: "authorization_code",
+        code: location!.searchParams.get("code") ?? "",
+        redirect_uri: GEMINI_REDIRECT,
+        client_id: regBody.client_id,
+        code_verifier: verifier,
+        resource: `${PUBLIC}/mcp`
+      })
+    });
+    expect(token.statusCode).toBe(200);
+    const accessToken = (JSON.parse(token.payload) as { access_token: string }).access_token;
+
+    // 5. Call /mcp with the token; grant is stored bound to PUBLIC origin.
+    const called = await h.app.inject({
+      method: "POST",
+      url: "/mcp",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream"
+      },
+      payload: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
+    });
+    expect(called.statusCode).toBe(200);
+    const grants = await grantsOf(h);
+    const grant = grantNamed(grants, "gemini");
+    expect(grant.client_id).toBe(regBody.client_id);
+    expect(grant.client_name).toBe("Gemini CLI MCP Client");
+    expect(grant.resource).toBe(PUBLIC);
+    expect(h.fetchImpl).toHaveBeenCalledTimes(0);
+  });
+
+  it("refuses a /token exchange whose resource differs from /authorize (/mcp vs root)", async () => {
+    const h = await pluginHarness();
+    const { verifier, challenge: codeChallenge } = pkce();
+    const page = await h.app.inject({
+      method: "GET",
+      url: authorizeUrl({ challenge: codeChallenge, resource: `${PUBLIC}/mcp` })
+    });
+    expect(page.statusCode).toBe(200);
+    const challenge = challengeOf(page.payload);
+    const approved = await submit(h, challenge, {
+      name: "dots",
+      assertion: assertionFor(h, challenge)
+    });
+    const code = approvalLocation(approved)!.searchParams.get("code") ?? "";
+    const token = await h.app.inject({
+      method: "POST",
+      url: "/token",
+      headers: FORM,
+      payload: form({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: CHATGPT_REDIRECT,
+        client_id: CHATGPT,
+        code_verifier: verifier,
+        resource: PUBLIC
+      })
+    });
+    expect(token.statusCode).toBe(400);
+    expect(JSON.parse(token.payload).error).toBe("invalid_grant");
+    expect(JSON.parse(token.payload).error_description).toContain(`${PUBLIC}/mcp`);
+  });
+
+  it.each([
+    [
+      "non-loopback https redirect",
+      { redirect_uris: ["https://evil.example/cb"] },
+      "invalid_redirect_uri"
+    ],
+    ["LAN IP redirect", { redirect_uris: ["http://192.168.1.5/cb"] }, "invalid_redirect_uri"],
+    [
+      "spoofed localhost host",
+      { redirect_uris: ["http://localhost.evil.com/cb"] },
+      "invalid_redirect_uri"
+    ],
+    ["empty redirect_uris", { redirect_uris: [] }, "invalid_redirect_uri"],
+    [
+      "non-none auth method",
+      { redirect_uris: [GEMINI_REDIRECT], token_endpoint_auth_method: "client_secret_basic" },
+      "invalid_client_metadata"
+    ],
+    [
+      "missing authorization_code grant",
+      { redirect_uris: [GEMINI_REDIRECT], grant_types: ["client_credentials"] },
+      "invalid_client_metadata"
+    ],
+    [
+      "missing code response_type",
+      { redirect_uris: [GEMINI_REDIRECT], response_types: ["token"] },
+      "invalid_client_metadata"
+    ],
+    [
+      "control chars in client_name",
+      { redirect_uris: [GEMINI_REDIRECT], client_name: "bad\nname" },
+      "invalid_client_metadata"
+    ],
+    [
+      "overlong client_name",
+      { redirect_uris: [GEMINI_REDIRECT], client_name: "a".repeat(129) },
+      "invalid_client_metadata"
+    ]
+  ])("POST /register refuses %s", async (_label, payload, expectedError) => {
+    const h = await pluginHarness();
+    const res = await h.app.inject({
+      method: "POST",
+      url: "/register",
+      headers: JSON_HEADERS,
+      payload: JSON.stringify(payload)
+    });
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.payload).error).toBe(expectedError);
+  });
+
+  it("dynamic registrations expire with challengeLifetimeMs and evict oldest at challengeCap", async () => {
+    const clock = manualClock();
+    const h = await pluginHarness({
+      now: clock.now,
+      config: { challengeLifetimeMs: 1000, challengeCap: 2 }
+    });
+    const reg = async (name: string) => {
+      const res = await h.app.inject({
+        method: "POST",
+        url: "/register",
+        headers: JSON_HEADERS,
+        payload: JSON.stringify({ client_name: name, redirect_uris: [GEMINI_REDIRECT] })
+      });
+      return (JSON.parse(res.payload) as { client_id: string }).client_id;
+    };
+    const first = await reg("first");
+    const second = await reg("second");
+    const third = await reg("third");
+
+    // First was evicted at cap 2.
+    const evicted = await openPage(h, { clientId: first, redirectUri: GEMINI_REDIRECT });
+    expect(evicted.page.statusCode).toBe(400);
+    expect(h.fetchImpl).toHaveBeenCalledTimes(0);
+
+    // Second works before expiry, and fails if expired between GET and POST.
+    const opened = await openPage(h, { clientId: second, redirectUri: GEMINI_REDIRECT });
+    expect(opened.page.statusCode).toBe(200);
+    clock.advance(1000);
+    const expiredGet = await openPage(h, { clientId: third, redirectUri: GEMINI_REDIRECT });
+    expect(expiredGet.page.statusCode).toBe(400);
+    expect(h.fetchImpl).toHaveBeenCalledTimes(0);
+  });
+
+  it("refuses an unknown or malformed /clients/dynamic/ client_id without fetching", async () => {
+    const h = await pluginHarness();
+    for (const id of [
+      `${PUBLIC}/clients/dynamic/${"a".repeat(32)}`,
+      `${PUBLIC}/clients/dynamic/not-hex`
+    ]) {
+      const { page } = await openPage(h, { clientId: id, redirectUri: GEMINI_REDIRECT });
+      expect(page.statusCode).toBe(400);
+      expect(h.fetchImpl).toHaveBeenCalledTimes(0);
+    }
+  });
 });

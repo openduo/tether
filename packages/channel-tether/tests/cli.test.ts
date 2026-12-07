@@ -382,6 +382,39 @@ describe("tool commands", () => {
     expect(t.h.daemon.mock.calls.some(([method]) => method === "spine.record")).toBe(true);
   });
 
+  it("record --stdin reads JSON from standard input and lets CLI options override it", async () => {
+    const t = await cliHarness();
+    await t.loggedIn("gemini");
+    t.io.readStdin = async () =>
+      JSON.stringify({
+        conversation: "conv-gemini",
+        board_rev: "rev-1",
+        said: 'He said "check\nthe logs"',
+        did: "Inspected logs and fixed the bug",
+        outcome: "done",
+        model: "from-stdin"
+      });
+    expect(await t.cli("record", "--stdin", "--model", "gemini-2.5-pro"), t.out.stderr).toBe(0);
+    const recorded = t.h.daemon.mock.calls
+      .filter(([method]) => method === "spine.record")
+      .at(-1)?.[1] as { conversation?: string; payload?: Record<string, unknown> } | undefined;
+    expect(recorded?.conversation).toBe("conv-gemini");
+    expect(recorded?.payload?.text).toBe('He said "check\nthe logs"');
+    expect(recorded?.payload?.model).toBe("gemini-2.5-pro");
+  });
+
+  it("record --stdin exits 2 on invalid JSON or a non-object", async () => {
+    const t = await cliHarness();
+    await t.loggedIn("gemini");
+    t.io.readStdin = async () => "{ not json";
+    expect(await t.cli("record", "--stdin")).toBe(2);
+    expect(t.out.stderr).toContain("JSON object");
+    t.out.stderr = "";
+    t.io.readStdin = async () => '["array"]';
+    expect(await t.cli("record", "--stdin")).toBe(2);
+    expect(t.out.stderr).toContain("JSON object");
+  });
+
   it("mail reads the unread mail, which then counts as read", async () => {
     const t = await cliHarness();
     const grant = await t.loggedIn();

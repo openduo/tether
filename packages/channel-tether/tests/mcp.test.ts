@@ -106,7 +106,7 @@ describe("transport", () => {
       });
       expect(response.statusCode).toBe(401);
       expect(response.headers["www-authenticate"]).toBe(
-        `Bearer resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource", scope="${SCOPES.join(" ")}"`
+        `Bearer resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource/mcp", scope="${SCOPES.join(" ")}"`
       );
       expect(h.daemon).toHaveBeenCalledTimes(0);
     }

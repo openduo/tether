@@ -343,7 +343,7 @@ function toolError(
 }
 
 export function protectedResourceMetadataUrl(publicUrl: string): string {
-  return `${publicUrl}/.well-known/oauth-protected-resource`;
+  return `${publicUrl}/.well-known/oauth-protected-resource/mcp`;
 }
 
 type DaemonOutcome = { result: unknown } | { failed: CallToolResult };

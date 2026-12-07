@@ -36,6 +36,11 @@ loopback by default (`ALADUO_TETHER_HOST` names another IP literal). This page s
 - **The built-in client is approved like any other.** The `duoduo-tether` command line's client
   document is a constant of the channel, so nothing is fetched for it; the owner's passkey and name
   are still required for every connection, and its return address is loopback only.
+- **Dynamic registration is loopback-only and ephemeral.** `POST /register` accepts only public
+  clients (`token_endpoint_auth_method: "none"`) whose `redirect_uris` are loopback `http`
+  addresses, so an authorization code can go nowhere but the device whose browser approved.
+  Registrations are held in memory only, bounded by the challenge lifetime and cap, so
+  unauthenticated callers cannot write to `state/`; approval still needs the owner's passkey.
 - **Grants are bound to the origin.** A token issued under one public URL is refused under another.
 - **duoduo's main session is told of each new connection.** Every token the owner's approval
   issues sends one notice to the session duoduo resolves as `main`: the connection name, the

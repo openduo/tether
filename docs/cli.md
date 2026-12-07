@@ -1,7 +1,7 @@
 # duoduo-tether, the client command line
 
 `duoduo-tether` connects any agent that can run a shell command to a duoduo host as a connected
-assistant: Claude Code, Codex, an agent you built yourself. Each command is one MCP tool of the
+assistant: Claude Code, Codex, Gemini CLI, an agent you built yourself. Each command is one MCP tool of the
 tether endpoint (see [protocol.md](protocol.md#tools)), so the agent needs no MCP client, one
 connection and one credential. `listen` is a command that exits, or prints a line, when mail
 arrives, so an agent can be woken by it.
@@ -92,23 +92,28 @@ there is; with none, or several, it exits 2 and names the hosts it found.
 
 ## Commands
 
-| Command                                                                                                                        | Tool               | What it does                                                          |
-| ------------------------------------------------------------------------------------------------------------------------------ | ------------------ | --------------------------------------------------------------------- |
-| `login <url> [--name <name>] [--via <origin>]`                                                                                 | (OAuth)            | Connect; see above                                                    |
-| `logout`                                                                                                                       | (`/revoke`)        | Revoke the token on the host, then delete the token file              |
-| `status`                                                                                                                       | (resource list)    | The host and grant, with the token checked live                       |
-| `context [--conversation <id>]`                                                                                                | `GetContext`       | Who this assistant is, duoduo's board, and a conversation id          |
-| `memory <path>`                                                                                                                | `ReadMemory`       | One memory file, as the board names it                                |
-| `events [options]`                                                                                                             | `ReadEvents`       | One day of duoduo's event log, external view                          |
-| `addresses`                                                                                                                    | `ListAddresses`    | Who this assistant can mail                                           |
-| `mail [<id>] [--after <id>]`                                                                                                   | `ReadMail`         | Unread mail (which then counts as read), or one mail by id            |
-| `send [--to <a>] [--in-reply-to <id>] [--idempotency-key <k>] [<message>]`                                                     | `SendMail`         | Send mail; the message is the argument, or standard input when absent |
-| `record --conversation <id> --board-rev <rev> --said <t> --did <t> --outcome <t> [--from <t>] [--artifact <t>] [--model <id>]` | `RecordExperience` | Record a turn for duoduo                                              |
-| `listen [--follow]`                                                                                                            | (push)             | Wait for mail; see [Listening](#listening)                            |
+| Command                                                                                                                                  | Tool               | What it does                                                          |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------- |
+| `login <url> [--name <name>] [--via <origin>]`                                                                                           | (OAuth)            | Connect; see above                                                    |
+| `logout`                                                                                                                                 | (`/revoke`)        | Revoke the token on the host, then delete the token file              |
+| `status`                                                                                                                                 | (resource list)    | The host and grant, with the token checked live                       |
+| `context [--conversation <id>]`                                                                                                          | `GetContext`       | Who this assistant is, duoduo's board, and a conversation id          |
+| `memory <path>`                                                                                                                          | `ReadMemory`       | One memory file, as the board names it                                |
+| `events [options]`                                                                                                                       | `ReadEvents`       | One day of duoduo's event log, external view                          |
+| `addresses`                                                                                                                              | `ListAddresses`    | Who this assistant can mail                                           |
+| `mail [<id>] [--after <id>]`                                                                                                             | `ReadMail`         | Unread mail (which then counts as read), or one mail by id            |
+| `send [--to <a>] [--in-reply-to <id>] [--idempotency-key <k>] [<message>]`                                                               | `SendMail`         | Send mail; the message is the argument, or standard input when absent |
+| `record [--stdin] --conversation <id> --board-rev <rev> --said <t> --did <t> --outcome <t> [--from <t>] [--artifact <t>] [--model <id>]` | `RecordExperience` | Record a turn for duoduo (`--stdin` reads fields as one JSON object)  |
+| `listen [--follow]`                                                                                                                      | (push)             | Wait for mail; see [Listening](#listening)                            |
 
 `events` takes the tool's arguments as options: `--date`, `--interval`, `--from`, `--to`,
 `--session`, `--types <a,b>`, `--kind`, `--after`, `--show`, and the flags `--unfiltered`,
 `--count-only`, `--sessions`, `--jsonl` (the tool's `json`: one JSON object per row).
+
+`record --stdin` reads one JSON object (`conversation`, `board_rev`, `said`, `did`, `outcome`, and
+optional `from`, `artifact`, `model`) from standard input; any option given on the command line
+overrides the same field from standard input. This avoids shell quoting issues for multi-line
+messages.
 
 Options use the tool's argument names with `-` for `_`. Nothing is added: the command sends what you
 give it, once, with no retry and no idempotency key of its own. One-shot commands have no time limit;
@@ -243,3 +248,59 @@ Keep the script running with your own supervisor:
   `PATH`. Choose the restart delay by what a failed run costs.
 - **systemd** (Linux): a user service with `Restart=on-failure`. Choose `RestartSec` by what a
   failed run costs.
+
+## Using Gemini CLI
+
+Gemini CLI can connect to tether in two ways, and you can use both together:
+
+1. **Native MCP (interactive sessions).** Add the tether endpoint as a Streamable HTTP MCP server
+   and authenticate once with your passkey (tether serves RFC 9728 metadata at
+   `/.well-known/oauth-protected-resource/mcp` and loopback-only dynamic registration at
+   `/register`):
+
+   ```bash
+   gemini mcp add --transport http --scope user duoduo https://tether.example.com/mcp
+   ```
+
+   Then run `/mcp auth duoduo` inside Gemini CLI and approve with your passkey. Gemini CLI receives
+   tether's MCP instructions and all seven tools directly.
+
+2. **`duoduo-tether` CLI (mail wake-up, remote/SSH, or `--via` private routes).** Log in once with
+   `duoduo-tether login https://tether.example.com --name gemini`, add a Gemini CLI policy file so
+   `duoduo-tether` runs without a confirmation prompt while other shell commands still ask:
+
+   ```toml
+   # ~/.gemini/policies/duoduo-tether.toml
+   [[rule]]
+   toolName = "run_shell_command"
+   commandPrefix = "duoduo-tether"
+   decision = "allow"
+   priority = 100
+   ```
+
+   To let duoduo mail wake Gemini CLI when no session is open, run a supervisor loop with
+   `gemini -p`:
+
+   ```sh
+   #!/bin/sh
+   # tether-gemini-loop.sh: wait for duoduo mail, then let Gemini CLI handle it.
+   cd "$HOME/work/assistant" || exit 1
+   while :; do
+     duoduo-tether listen
+     case $? in
+       0) ;;
+       3) echo "tether connection is gone; log in again with duoduo-tether login" >&2; exit 0 ;;
+       *) exit 1 ;;
+     esac
+     gemini -p "You have duoduo mail. Read it with duoduo-tether mail, handle it, answer with duoduo-tether send, and record the turn with duoduo-tether record --stdin." || exit 1
+   done
+   ```
+
+   Follow the same rule as above: keep only the policy rules that the mail Gemini CLI handles
+   needs; do not run an unattended mail loop with `--approval-mode=yolo`, because mail is never the
+   owner's permission for outward or irreversible actions.
+
+   When using `duoduo-tether` interactively inside Gemini CLI without the native MCP connector, add
+   a short section to your workspace `GEMINI.md` telling Gemini CLI to call `duoduo-tether context`
+   at the start of a turn, use `duoduo-tether memory` / `events` / `mail` / `send` as needed, and
+   pipe a JSON object into `duoduo-tether record --stdin` before its final reply.

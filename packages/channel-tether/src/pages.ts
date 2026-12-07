@@ -136,10 +136,13 @@ export type AuthorizePageInput = {
   /** As the request named it; unverified until the passkey, unless hosted. */
   redirectUri: string;
   /**
-   * Where the client document comes from: built into this duoduo or hosted by
-   * it (GET already checked the redirect), or the client's own, unverified until the passkey.
+   * Where the client document comes from: built into this duoduo, hosted by
+   * it, dynamically registered for a loopback callback (GET already checked
+   * the redirect), or the client's own, unverified until the passkey.
    */
-  origin: "built-in" | "hosted" | "external";
+  origin: "built-in" | "hosted" | "dynamic" | "external";
+  /** For a dynamic registration: the client_name it claimed, when any. */
+  clientName?: string | null;
   scopes: readonly Scope[];
   name: string;
   /** The reason a submitted name was refused, after a verified passkey. */
@@ -171,13 +174,21 @@ export function authorizePage(input: AuthorizePageInput): Page {
               ` address with a code; if nothing answers there, copy the whole address from the` +
               ` address bar back to the app.</p>`
           ]
-        : [
-            `<p>App: <b>${escapeHtml(input.clientId)}</b> <span class="claim">(not verified yet)</span></p>`,
-            `<p>Returns to: <b>${escapeHtml(input.redirectUri)}</b> <span class="claim">(not verified yet)</span></p>`,
-            `<p class="claim">Several apps can share one app address; the return address tells you which` +
-              ` one asks. After your passkey, duoduo fetches the app address and checks that it lists` +
-              ` this return address; if it does not, nothing is approved.</p>`
-          ]),
+        : input.origin === "dynamic"
+          ? [
+              `<p>App: <b>${escapeHtml(input.clientName ? `${input.clientName} (${input.clientId})` : input.clientId)}</b> <span class="verified">(registered on this duoduo for a loopback callback)</span></p>`,
+              `<p>Returns to: <b>${escapeHtml(input.redirectUri)}</b> <span class="verified">(verified: a loopback address on the device that started the login)</span></p>`,
+              `<p class="claim">This app registered locally without a hosted client document and` +
+                ` can return only to a loopback address on the owner's device. Its name is its` +
+                ` own claim. After your passkey the browser goes to that address with a code.</p>`
+            ]
+          : [
+              `<p>App: <b>${escapeHtml(input.clientId)}</b> <span class="claim">(not verified yet)</span></p>`,
+              `<p>Returns to: <b>${escapeHtml(input.redirectUri)}</b> <span class="claim">(not verified yet)</span></p>`,
+              `<p class="claim">Several apps can share one app address; the return address tells you which` +
+                ` one asks. After your passkey, duoduo fetches the app address and checks that it lists` +
+                ` this return address; if it does not, nothing is approved.</p>`
+            ]),
     `<p>It will be able to:</p><ul>`,
     ...input.scopes.map((scope) => `<li>${escapeHtml(SCOPE_WORDS[scope])}</li>`),
     `</ul>`,

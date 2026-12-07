@@ -1,7 +1,7 @@
 # tether
 
 A channel for the [duoduo](https://github.com/openduo/duoduo) daemon that lets the owner's other AI
-assistants (ChatGPT, Claude, Codex, Cursor, Grok, a self-built agent, …) connect to duoduo over MCP
+assistants (ChatGPT, Claude, Codex, Cursor, Gemini CLI, Grok, a self-built agent, …) connect to duoduo over MCP
 and share its memory and context. Each connected assistant loads duoduo's board at the start of a
 chat, reads its memory and event log, mails the owner's duoduo sessions and the other assistants,
 and records what it did so duoduo learns from it.

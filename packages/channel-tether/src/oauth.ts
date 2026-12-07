@@ -30,7 +30,14 @@ import {
   type FetchLike
 } from "./cimd";
 import { BUILT_IN_CLIENT_NAME, BUILT_IN_REDIRECT_URIS } from "./client-contract";
-import { hostedClientOf, hostedNameOf, redirectListed } from "./clients";
+import {
+  dynamicClientId,
+  dynamicIdOf,
+  hostedClientOf,
+  hostedNameOf,
+  isLoopbackRedirect,
+  redirectListed
+} from "./clients";
 import { RESERVED_TETHER_NAMES, SCOPES, type TetherConfig, type Scope } from "./config";
 import { DaemonUnreachableError, type DaemonCall } from "./forward";
 import { authorizePage, errorPage, nameSlug, replacedPage } from "./pages";
@@ -63,29 +70,42 @@ function rpIdOf(publicUrl: string): string {
   return new URL(publicUrl).hostname;
 }
 
-/** `https://host` and `https://host/` are the one canonical resource; nothing else is. */
-export function isCanonicalResource(value: unknown, publicUrl: string): boolean {
-  if (typeof value !== "string") return false;
+/**
+ * The canonical resource accepted for this server, or null. Both the public
+ * origin (`https://host`, `https://host/`) and the MCP endpoint
+ * (`https://host/mcp`, `https://host/mcp/`) name this one resource; nothing
+ * else does.
+ */
+export function canonicalResource(value: unknown, publicUrl: string): string | null {
+  if (typeof value !== "string") return null;
   try {
     const parsed = new URL(value);
-    return (
-      parsed.origin === publicUrl &&
-      parsed.pathname === "/" &&
-      parsed.search === "" &&
-      parsed.hash === "" &&
-      parsed.username === "" &&
-      parsed.password === ""
-    );
+    if (
+      parsed.origin !== publicUrl ||
+      parsed.search !== "" ||
+      parsed.hash !== "" ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return null;
+    }
+    if (parsed.pathname === "/") return publicUrl;
+    if (parsed.pathname === "/mcp" || parsed.pathname === "/mcp/") return `${publicUrl}/mcp`;
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isCanonicalResource(value: unknown, publicUrl: string): boolean {
+  return canonicalResource(value, publicUrl) !== null;
 }
 
 // --- discovery ---------------------------------------------------------------------------
 
-export function protectedResourceMetadata(publicUrl: string): Reply {
+export function protectedResourceMetadata(publicUrl: string, resource: string = publicUrl): Reply {
   return json(200, {
-    resource: publicUrl,
+    resource,
     authorization_servers: [publicUrl],
     scopes_supported: SCOPES,
     bearer_methods_supported: ["header"]
@@ -98,6 +118,7 @@ export function authorizationServerMetadata(publicUrl: string): Reply {
     authorization_endpoint: `${publicUrl}/authorize`,
     token_endpoint: `${publicUrl}/token`,
     revocation_endpoint: `${publicUrl}/revoke`,
+    registration_endpoint: `${publicUrl}/register`,
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code"],
     code_challenge_methods_supported: ["S256"],
@@ -106,6 +127,111 @@ export function authorizationServerMetadata(publicUrl: string): Reply {
     client_id_metadata_document_supported: true,
     authorization_response_iss_parameter_supported: true,
     scopes_supported: SCOPES
+  });
+}
+
+// --- dynamic client registration (RFC 7591, loopback-only) ------------------------------
+
+/** Bounds display text rendered on the authorize page and stored in grants.json. */
+const MAX_CLIENT_NAME_CHARS = 128;
+
+function registerError(error: string, description: string): Reply {
+  return json(400, { error, error_description: description });
+}
+
+function hasControlChars(text: string): boolean {
+  return [...text].some((char) => char.charCodeAt(0) < 0x20 || char === "\u007f");
+}
+
+/**
+ * RFC 7591 dynamic client registration, restricted to public clients with
+ * loopback `http` callbacks (e.g. Gemini CLI). Registrations live in memory
+ * only with the challenge lifetime and cap, so unauthenticated callers cannot
+ * grow state/ on disk; approval still requires the owner's passkey.
+ */
+export function registerClient(deps: OAuthDeps, body: unknown): Reply {
+  if (!isRecord(body)) {
+    return registerError("invalid_client_metadata", "Registration body must be one JSON object.");
+  }
+  const rawRedirects = body.redirect_uris;
+  if (
+    !Array.isArray(rawRedirects) ||
+    rawRedirects.length === 0 ||
+    !rawRedirects.every((uri): uri is string => typeof uri === "string")
+  ) {
+    return registerError(
+      "invalid_redirect_uri",
+      "redirect_uris must be a non-empty array of loopback http URLs."
+    );
+  }
+  const outside = rawRedirects.find((uri) => !isLoopbackRedirect(uri));
+  if (outside !== undefined) {
+    return registerError(
+      "invalid_redirect_uri",
+      `Dynamic registration accepts only loopback http redirect_uris (127.0.0.1, localhost or [::1]); got ${JSON.stringify(outside)}.`
+    );
+  }
+  if (body.token_endpoint_auth_method !== undefined && body.token_endpoint_auth_method !== "none") {
+    return registerError(
+      "invalid_client_metadata",
+      "Dynamic registration supports only token_endpoint_auth_method none."
+    );
+  }
+  if (body.grant_types !== undefined) {
+    if (
+      !Array.isArray(body.grant_types) ||
+      !body.grant_types.every((grant) => typeof grant === "string") ||
+      !body.grant_types.includes("authorization_code")
+    ) {
+      return registerError(
+        "invalid_client_metadata",
+        "grant_types must be an array including authorization_code."
+      );
+    }
+  }
+  if (body.response_types !== undefined) {
+    if (
+      !Array.isArray(body.response_types) ||
+      !body.response_types.every((type) => typeof type === "string") ||
+      !body.response_types.includes("code")
+    ) {
+      return registerError(
+        "invalid_client_metadata",
+        "response_types must be an array including code."
+      );
+    }
+  }
+  let clientName: string | null = null;
+  if (body.client_name !== undefined) {
+    if (typeof body.client_name !== "string" || hasControlChars(body.client_name)) {
+      return registerError(
+        "invalid_client_metadata",
+        "client_name must be a single-line string with no control characters."
+      );
+    }
+    const trimmed = body.client_name.trim();
+    if (trimmed.length > MAX_CLIENT_NAME_CHARS) {
+      return registerError(
+        "invalid_client_metadata",
+        `client_name must be at most ${MAX_CLIENT_NAME_CHARS} characters.`
+      );
+    }
+    clientName = trimmed === "" ? null : trimmed;
+  }
+  const redirectUris = [...new Set(rawRedirects)];
+  const registered = deps.store.registerDynamicClient(
+    { clientName, redirectUris },
+    deps.config.challengeLifetimeMs,
+    deps.config.challengeCap
+  );
+  return json(201, {
+    client_id: dynamicClientId(deps.config.publicUrl, registered.id),
+    client_id_issued_at: Math.floor(deps.store.clock().getTime() / 1000),
+    ...(registered.clientName !== null ? { client_name: registered.clientName } : {}),
+    redirect_uris: registered.redirectUris,
+    grant_types: ["authorization_code"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none"
   });
 }
 
@@ -238,7 +364,11 @@ function parseScopes(raw: unknown): Scope[] | null {
   return SCOPES.filter((scope) => asked.includes(scope));
 }
 
-function originOf(hosted: string | null): "built-in" | "hosted" | "external" {
+function originOf(
+  hosted: string | null,
+  dynamic: boolean
+): "built-in" | "hosted" | "dynamic" | "external" {
+  if (dynamic) return "dynamic";
   if (hosted === BUILT_IN_CLIENT_NAME) return "built-in";
   return hosted === null ? "external" : "hosted";
 }
@@ -247,7 +377,8 @@ async function renderApproval(
   deps: OAuthDeps,
   request: AuthorizeRequest,
   name: string,
-  refusal?: string
+  refusal?: string,
+  clientName?: string | null
 ): Promise<Reply> {
   const challenge = deps.store.mintChallenge(
     { kind: "authorize", request },
@@ -255,10 +386,13 @@ async function renderApproval(
     deps.config.challengeCap
   );
   const passkeys = await deps.store.readPasskeys();
+  const dynamic = dynamicIdOf(request.clientId, deps.config.publicUrl) !== null;
+  const hosted = hostedNameOf(request.clientId, deps.config.publicUrl);
   return authorizePage({
     challenge,
     clientId: request.clientId,
-    origin: originOf(hostedNameOf(request.clientId, deps.config.publicUrl)),
+    origin: originOf(hosted, dynamic),
+    ...(clientName !== undefined ? { clientName } : {}),
     redirectUri: request.redirectUri,
     scopes: request.scopes as Scope[],
     name,
@@ -325,16 +459,28 @@ export async function authorizeGet(
   if (typeof query.code_challenge !== "string" || !S256_CHALLENGE.test(query.code_challenge)) {
     return cannotConnect("Its code_challenge is not a base64url SHA-256 value.");
   }
-  if (!isCanonicalResource(query.resource, publicUrl)) {
-    return cannotConnect(`Its resource is not ${publicUrl}.`);
+  const resource = canonicalResource(query.resource, publicUrl);
+  if (resource === null) {
+    return cannotConnect(`Its resource is not ${publicUrl} or ${publicUrl}/mcp.`);
   }
   const scopes = parseScopes(query.scope);
   if (scopes === null) {
     return cannotConnect(`Its scope is not a subset of ${SCOPES.join(" ")}.`);
   }
-  // A local read, so it is checked before the passkey. One text for an
-  // unknown name and an unlisted address: nothing stored is shown before the
-  // passkey, so the page must not tell which documents exist.
+  // A local read, so dynamic and hosted clients are checked before the passkey.
+  // One text for an unknown name and an unlisted address: nothing stored is
+  // shown before the passkey, so the page must not tell which documents exist.
+  const dynamicId = dynamicIdOf(clientId, publicUrl);
+  const dynamicClient = dynamicId === null ? null : deps.store.getDynamicClient(dynamicId);
+  if (
+    dynamicId !== null &&
+    (dynamicClient === null || !redirectListed(dynamicClient.redirectUris, redirectUri))
+  ) {
+    return cannotConnect(
+      "This app's registration expired, was not found, or does not list this return address." +
+        " Start connecting again from the app."
+    );
+  }
   const hosted = hostedNameOf(clientId, publicUrl);
   if (hosted !== null && !(await hostedAccepts(deps.store, hosted, redirectUri))) {
     return cannotConnect(
@@ -357,18 +503,28 @@ export async function authorizeGet(
     state: typeof query.state === "string" ? query.state : null,
     codeChallenge: query.code_challenge,
     scopes,
-    resource: publicUrl
+    resource
   };
   // The built-in client is shared by every agent that runs duoduo-tether, so
   // its name says nothing about this connection: the field starts empty, or
   // with the name the command line asked for, and the owner decides.
   const prefill =
-    hosted === BUILT_IN_CLIENT_NAME
-      ? typeof query.name === "string"
-        ? query.name
+    dynamicClient !== null
+      ? dynamicClient.clientName !== null
+        ? nameSlug(dynamicClient.clientName)
         : ""
-      : (hosted ?? nameSlug(new URL(clientId).host));
-  return renderApproval(deps, request, prefill);
+      : hosted === BUILT_IN_CLIENT_NAME
+        ? typeof query.name === "string"
+          ? query.name
+          : ""
+        : (hosted ?? nameSlug(new URL(clientId).host));
+  return renderApproval(
+    deps,
+    request,
+    prefill,
+    undefined,
+    dynamicClient !== null ? dynamicClient.clientName : undefined
+  );
 }
 
 async function verifyAssertion(
@@ -444,8 +600,21 @@ export async function authorizePost(
         "Nothing was approved. Start connecting again from the app."
       );
     }
-    // A hosted document is read again inside the mutex; it may have been
-    // removed since GET. Before the name: a gone document ends this request.
+    // Dynamic and hosted registrations are checked again inside the mutex; a
+    // registration may have expired or been removed since GET.
+    const dynamicId = dynamicIdOf(request.clientId, deps.config.publicUrl);
+    const dynamicClient = dynamicId === null ? null : deps.store.getDynamicClient(dynamicId);
+    if (
+      dynamicId !== null &&
+      (dynamicClient === null || !redirectListed(dynamicClient.redirectUris, request.redirectUri))
+    ) {
+      return errorPage(
+        400,
+        "This app's registration expired",
+        "The temporary registration for this app expired before approval finished. Nothing was" +
+          " approved. Start connecting again from the app."
+      );
+    }
     const hosted = hostedNameOf(request.clientId, deps.config.publicUrl);
     if (hosted !== null && !(await hostedAccepts(deps.store, hosted, request.redirectUri))) {
       return errorPage(
@@ -459,9 +628,19 @@ export async function authorizePost(
     }
     const name = typeof form.name === "string" ? form.name.trim() : "";
     const refusal = await nameRefusal(deps, name, request.clientId);
-    if (refusal !== null) return renderApproval(deps, request, name, refusal);
+    if (refusal !== null) {
+      return renderApproval(
+        deps,
+        request,
+        name,
+        refusal,
+        dynamicClient !== null ? dynamicClient.clientName : undefined
+      );
+    }
     let client: { clientName: string | null; clientAuth: ClientAuth };
-    if (hosted !== null) {
+    if (dynamicClient !== null) {
+      client = { clientName: dynamicClient.clientName, clientAuth: { method: "none" } };
+    } else if (hosted !== null) {
       client = { clientName: hosted, clientAuth: { method: "none" } };
     } else {
       // The first fetch for this client, after the owner's passkey.
@@ -573,7 +752,8 @@ const absent = (value: unknown): boolean => typeof value !== "string" || value =
  */
 function bindingMismatch(
   form: Record<string, unknown>,
-  bound: { clientId: string; redirectUri: string; resource: string; codeChallenge: string }
+  bound: { clientId: string; redirectUri: string; resource: string; codeChallenge: string },
+  publicUrl: string
 ): string | null {
   const problems: string[] = [];
   const names: string[] = [];
@@ -593,7 +773,7 @@ function bindingMismatch(
         : "redirect_uri is not the one the authorization request used"
     );
   }
-  if (!isCanonicalResource(form.resource, bound.resource)) {
+  if (canonicalResource(form.resource, publicUrl) !== bound.resource) {
     names.push("resource");
     problems.push(
       absent(form.resource)
@@ -664,12 +844,14 @@ export async function exchangeToken(
         );
       }
     }
-    const mismatch = bindingMismatch(form, bound);
+    const mismatch = bindingMismatch(form, bound, deps.config.publicUrl);
     if (mismatch !== null) return tokenError("invalid_grant", mismatch);
     // An approval for another client may have taken the name since this one was approved.
     const refusal = await nameRefusal(deps, bound.name, bound.clientId);
     if (refusal !== null) return tokenError("invalid_grant", `${refusal} Connect again.`);
-    const { token, grant } = await deps.store.commitGrant(bound);
+    // Grants are bound to the public origin so a public URL change refuses every
+    // grant uniformly, whether authorized with <publicUrl> or <publicUrl>/mcp.
+    const { token, grant } = await deps.store.commitGrant(bound, deps.config.publicUrl);
     // The session exists before the token is out, and a replaced grant's
     // unread mail is bounced under this same turn of the mutex.
     await deps.mail.approved(grant);
